@@ -1,0 +1,91 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="UTF-8">
+<title>Migrar datos — Panadería</title>
+<script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-app-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-firestore-compat.js"></script>
+<style>
+  body{font-family:sans-serif;max-width:480px;margin:60px auto;padding:0 20px;color:#4a3526;}
+  #status{white-space:pre-line;line-height:1.6;}
+  button{background:#c9743f;color:#fff;border:none;border-radius:8px;padding:12px 20px;font-weight:700;font-size:15px;cursor:pointer;}
+</style>
+</head>
+<body>
+<h2>Migrar datos a Firebase</h2>
+<p>Esta página solo se usa <b>una vez</b> para copiar tus trabajadores, productos y datos de hoy desde el borrador anterior hacia tu propia base de datos. Después de usarla puedes borrarla.</p>
+<button id="go">Importar datos</button>
+<div id="status" style="margin-top:20px;"></div>
+
+<script>
+const firebaseConfig = {
+  apiKey: "AIzaSyBT8AnGNyjeDaTxuqxFRyqgVfFdCSCQtho",
+  authDomain: "panaderia-produccion.firebaseapp.com",
+  projectId: "panaderia-produccion",
+  storageBucket: "panaderia-produccion.firebasestorage.app",
+  messagingSenderId: "917648302192",
+  appId: "1:917648302192:web:3e2fdd7cbda14c850714b5",
+  measurementId: "G-G8GPPHFB7P"
+};
+firebase.initializeApp(firebaseConfig);
+const db = firebase.firestore();
+
+const workers = [
+  ["0d052088-cdb1-47d8-8926-7226f4249331", {name:"Lugo",pin:"04",active:true,saldoBase:0,createdAt:1797134665423}],
+  ["15eeede9-44a1-475e-8248-3b4ce627930e", {name:"Wagner",pin:"01",active:true,saldoBase:0,createdAt:1797134494341}],
+  ["717568eb-0a6b-4d5d-887c-0f1702dc9183", {name:"David",pin:"03",active:true,saldoBase:0,createdAt:1797134647894}],
+  ["7ace65dc-09ec-4057-846e-cdefd19c23d9", {name:"Marvin",pin:"05",active:true,saldoBase:0,createdAt:1797134677976}],
+  ["8840e677-b0c3-43bd-99a9-6411421829bd", {name:"Mary",pin:"07",active:true,saldoBase:0,createdAt:1797134701401}],
+  ["bae09ba4-e780-4796-9f13-6ed75cb4931c", {name:"Angelica",pin:"08",active:true,saldoBase:0,createdAt:1797134708921}],
+  ["c7afbcc6-52b2-4085-bec3-ae41f304558a", {name:"Abogado",pin:"06",active:true,saldoBase:0,createdAt:1797134691952}],
+  ["e412572f-80ba-4cdb-8dae-3bb56484a41a", {name:"Nicol",pin:"09",active:true,saldoBase:0,createdAt:1797134722402}],
+  ["effce410-5578-4679-a06f-3d6217d0e106", {name:"Byron",pin:"02",active:true,saldoBase:0,createdAt:1797134632765}],
+];
+const products = [
+  ["p1", {name:"Rosquitas de 100 gramos",order:0,createdAt:1797135000000}],
+  ["p2", {name:"Rosquitas de 50 gramos",order:1,createdAt:1797135000001}],
+  ["p3", {name:"Rosquitas de panela",order:2,createdAt:1797135000002}],
+  ["p4", {name:"Prestiños",order:3,createdAt:1797135000003}],
+  ["p5", {name:"Galletas de coco",order:4,createdAt:1797135000004}],
+  ["p6", {name:"Cachos",order:5,createdAt:1797135000005}],
+];
+const config = {businessName:"Mi Panadería",currency:"$",decimals:2,adminPassword:"0112",pricePerTray:0.3};
+const production = [
+  ["Lugo","0d052088-cdb1-47d8-8926-7226f4249331",53],
+  ["Wagner","15eeede9-44a1-475e-8248-3b4ce627930e",78],
+  ["David","717568eb-0a6b-4d5d-887c-0f1702dc9183",55],
+  ["Marvin","7ace65dc-09ec-4057-846e-cdefd19c23d9",15],
+  ["Mary","8840e677-b0c3-43bd-99a9-6411421829bd",33],
+  ["Angelica","bae09ba4-e780-4796-9f13-6ed75cb4931c",50],
+  ["Abogado","c7afbcc6-52b2-4085-bec3-ae41f304558a",15],
+  ["Nicol","e412572f-80ba-4cdb-8dae-3bb56484a41a",25],
+  ["Byron","effce410-5578-4679-a06f-3d6217d0e106",90],
+];
+
+document.getElementById('go').onclick = async () => {
+  const statusEl = document.getElementById('status');
+  statusEl.textContent = 'Importando...\n';
+  try {
+    for (const [id, data] of workers) {
+      await db.doc('workers/'+id).set(data);
+      statusEl.textContent += `Trabajador: ${data.name} ✓\n`;
+    }
+    for (const [id, data] of products) {
+      await db.doc('products/'+id).set(data);
+      statusEl.textContent += `Producto: ${data.name} ✓\n`;
+    }
+    await db.doc('config/app').set(config);
+    statusEl.textContent += `Configuración ✓\n`;
+    for (const [name, wid, qty] of production) {
+      const docId = '2026-12-12_'+wid;
+      await db.doc('production/'+docId).set({date:'2026-12-12', workerId:wid, workerName:name, quantity:qty, price:0.3, updatedAt:Date.now()});
+      statusEl.textContent += `Latas de ${name} (12/12): ${qty} ✓\n`;
+    }
+    statusEl.textContent += '\n¡Listo! Ya puedes cerrar esta página y usar la app normal (index.html).';
+  } catch (e) {
+    statusEl.textContent += '\nError: ' + e.message;
+  }
+};
+</script>
+</body>
+</html>
