@@ -1,6 +1,6 @@
 # Panadería — Control de Producción
 
-App para anotar diariamente las latas que hace cada trabajador, llevar el inventario de producción por producto, y ver cuánto se le debe a cada quien.
+App para anotar diariamente las latas que hace cada trabajador, llevar el inventario de producción por producto, y ver cuánto se le debe  a cada quien.
 
 ## Archivos
 
