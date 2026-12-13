@@ -108,7 +108,7 @@ function addDays(d, n){ const r = new Date(d); r.setDate(r.getDate()+n); return 
 function fmtDM(d){ return pad2(d.getDate())+'/'+pad2(d.getMonth()+1); }
 function weekDayName(d){ return ['Dom','Lun','Mar','Mié','Jue','Vie','Sáb'][d.getDay()]; }
 
-let CFG = { businessName:'Mi Panadería', currency:'$', decimals:2, adminPassword:'', pricePerTray:0.3, pricePerPackaging:0 };
+let CFG = { businessName:'Mi Panadería', currency:'$', decimals:2, adminPassword:'', pricePerTray:0.3, pricePerParada:3.43 };
 function money(n){
   n = Number(n)||0;
   return CFG.currency + n.toLocaleString('es-CO', {minimumFractionDigits:CFG.decimals, maximumFractionDigits:CFG.decimals});
@@ -126,7 +126,9 @@ let regDate = todayStr();
 let regEntries = {}; // workerId -> qty buffer
 let regLoaded = false;
 let empDate = todayStr();
-let empEntries = {}; // workerId -> qty buffer (empacadas)
+let empParadas = ''; // "paradas" hechas ese día (buffer de texto)
+let empTotal = null; // total del día a repartir (buffer numérico; null = usar el calculado)
+let empSelected = {}; // workerId -> true si estuvo presente empacando ese día
 let empLoaded = false;
 let prodDate = todayStr();
 let prodEntries = {}; // productId -> qty buffer
@@ -204,7 +206,8 @@ async function loadInventoryRange(startStr, endStr){
 function computeSaldo(worker, allLatas, allPagos, allEmpaques){
   const base = Number(worker.saldoBase)||0;
   const earnedLatas = allLatas.filter(e=>e.workerId===worker.id).reduce((s,e)=>s+(Number(e.quantity)||0)*(Number(e.price)||0),0);
-  const earnedEmpaques = (allEmpaques||[]).filter(e=>e.workerId===worker.id).reduce((s,e)=>s+(Number(e.quantity)||0)*(Number(e.price)||0),0);
+  // Empaque: a cada trabajador se le guarda directamente su parte ("amount") del total del día.
+  const earnedEmpaques = (allEmpaques||[]).filter(e=>e.workerId===worker.id).reduce((s,e)=>s+(Number(e.amount)||0),0);
   const paid = allPagos.filter(p=>p.workerId===worker.id).reduce((s,p)=>s+(Number(p.amount)||0),0);
   return base + earnedLatas + earnedEmpaques - paid;
 }
@@ -464,9 +467,9 @@ async function fetchWorkerData(){
     weekTrays += trays; weekMoney += moneyy;
     days.push({date:d, trays, money:moneyy});
   }
-  const weekEmpQty = weekEmpaqueEntries.reduce((s,e)=>s+(Number(e.quantity)||0),0);
-  const weekEmpMoney = weekEmpaqueEntries.reduce((s,e)=>s+(Number(e.quantity)||0)*(Number(e.price)||0),0);
-  workerWeekData = {days, weekTrays, weekMoney, weekEmpQty, weekEmpMoney};
+  const weekEmpDays = weekEmpaqueEntries.length;
+  const weekEmpMoney = weekEmpaqueEntries.reduce((s,e)=>s+(Number(e.amount)||0),0);
+  workerWeekData = {days, weekTrays, weekMoney, weekEmpDays, weekEmpMoney};
 
   workerSaldo = computeSaldo(currentWorker, allLatas, allPagos, allEmpaques);
   workerPagos = allPagos.filter(p=>p.workerId===currentWorker.id).sort((a,b)=>(b.createdAt||0)-(a.createdAt||0));
@@ -495,8 +498,8 @@ function renderWorkerDash(){
     <div style="background:var(--card);border-radius:14px;padding:16px 20px;box-shadow:var(--shadow);margin-bottom:14px;display:flex;gap:24px;flex-wrap:wrap;">
       <div><div style="font-size:22px;font-weight:800;">${data? data.weekTrays : '…'}</div><div style="font-size:12px;color:var(--brown-soft);">latas</div></div>
       <div><div style="font-size:22px;font-weight:800;">${data? money(data.weekMoney) : '…'}</div><div style="font-size:12px;color:var(--brown-soft);">producido</div></div>
-      ${data && data.weekEmpQty>0 ? `
-      <div><div style="font-size:22px;font-weight:800;">${data.weekEmpQty}</div><div style="font-size:12px;color:var(--brown-soft);">empacadas</div></div>
+      ${data && data.weekEmpDays>0 ? `
+      <div><div style="font-size:22px;font-weight:800;">${data.weekEmpDays}</div><div style="font-size:12px;color:var(--brown-soft);">días empacando</div></div>
       <div><div style="font-size:22px;font-weight:800;">${money(data.weekEmpMoney)}</div><div style="font-size:12px;color:var(--brown-soft);">por empaque</div></div>
       ` : ''}
     </div>
@@ -692,7 +695,7 @@ async function renderRegistrar(el){
   };
 }
 
-/* ---------- Registrar empacadas (por trabajador, por día; pago aparte de las latas) ---------- */
+/* ---------- Registrar empaque del día (paradas × valor por parada, repartido entre los presentes) ---------- */
 async function renderEmpaque(el){
   const active = workers.filter(w=>w.active!==false);
   if(active.length===0){
@@ -702,92 +705,88 @@ async function renderEmpaque(el){
   el.innerHTML = `<div style="text-align:center;padding:30px;color:var(--brown-soft);">Cargando…</div>`;
   if(!empLoaded){
     const existing = await loadEmpaquesForDate(empDate);
-    empEntries = {};
-    existing.forEach(e=>{ empEntries[e.workerId] = e.quantity; });
+    empSelected = {};
+    if(existing.length){
+      empParadas = String(existing[0].paradas!=null ? existing[0].paradas : '');
+      empTotal = existing[0].totalAmount!=null ? Number(existing[0].totalAmount) : null;
+      existing.forEach(e=>{ empSelected[e.workerId] = true; });
+    } else {
+      empParadas = '';
+      empTotal = null;
+    }
     empLoaded = true;
   }
-  let dayTotalQty=0, dayTotalMoney=0;
+
+  const paradasNum = Number(empParadas)||0;
+  const computedTotal = Math.round(paradasNum * (Number(CFG.pricePerParada)||0) * 100)/100;
+  const totalToUse = empTotal!=null ? empTotal : computedTotal;
+  const selectedIds = active.filter(w=>empSelected[w.id]).map(w=>w.id);
+  const perPerson = selectedIds.length>0 ? totalToUse/selectedIds.length : 0;
+
   const rows = active.map(w=>{
-    const val = empEntries[w.id]!=null ? empEntries[w.id] : '';
-    const qty = Number(val)||0;
-    const moneyy = qty*(Number(CFG.pricePerPackaging)||0);
-    dayTotalQty+=qty; dayTotalMoney+=moneyy;
-    return `<tr>
-      <td style="padding:8px 10px;font-weight:700;">${esc(w.name)}</td>
-      <td style="padding:4px;text-align:center;">
-        <div style="display:flex;gap:4px;align-items:center;justify-content:center;">
-          <input class="emp-input" data-worker="${esc(w.id)}" type="number" min="0" step="1" value="${esc(val)}" style="width:80px;padding:8px 6px;border-radius:8px;border:2px solid var(--line);text-align:center;font-size:15px;">
-          <button type="button" class="emp-calc-open" data-worker="${esc(w.id)}" title="Calculadora" style="background:var(--cream2);border:none;border-radius:8px;width:36px;height:36px;font-size:16px;">🧮</button>
-        </div>
-      </td>
-      <td style="padding:8px 10px;text-align:right;font-weight:700;color:var(--brown-soft);">${money(moneyy)}</td>
-    </tr>`;
+    const checked = !!empSelected[w.id];
+    return `<label style="display:flex;align-items:center;gap:10px;padding:10px 12px;border-radius:10px;background:${checked?'var(--cream2)':'transparent'};cursor:pointer;">
+      <input type="checkbox" class="emp-check" data-worker="${esc(w.id)}" ${checked?'checked':''} style="width:20px;height:20px;">
+      <span style="font-weight:700;flex:1;">${esc(w.name)}</span>
+      ${checked ? `<span style="font-weight:800;color:var(--terracotta-dark);">${money(perPerson)}</span>` : ''}
+    </label>`;
   }).join('');
 
   el.innerHTML = `
     <div style="background:var(--card);border-radius:14px;padding:18px;box-shadow:var(--shadow);margin-bottom:16px;">
-      <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;">
-        <label style="font-weight:700;">Fecha:</label>
-        <input id="emp-date" type="date" value="${empDate}" max="${todayStr()}" style="padding:8px 10px;border-radius:8px;border:2px solid var(--line);font-weight:700;">
-        <span style="color:var(--brown-soft);font-size:13px;">Valor por empacada: <b>${money(CFG.pricePerPackaging)}</b> (cámbialo en Ajustes)</span>
-        <button id="emp-save" style="margin-left:auto;background:var(--terracotta);color:#fff;border:none;border-radius:10px;padding:10px 18px;font-weight:800;">Guardar</button>
+      <div style="display:flex;gap:14px;align-items:flex-end;flex-wrap:wrap;">
+        <div>
+          <label style="font-weight:700;font-size:14px;display:block;margin-bottom:4px;">Fecha</label>
+          <input id="emp-date" type="date" value="${empDate}" max="${todayStr()}" style="padding:8px 10px;border-radius:8px;border:2px solid var(--line);font-weight:700;">
+        </div>
+        <div>
+          <label style="font-weight:700;font-size:14px;display:block;margin-bottom:4px;">Paradas hoy</label>
+          <input id="emp-paradas" type="number" min="0" step="1" value="${esc(empParadas)}" placeholder="ej: 7" style="width:110px;padding:8px 10px;border-radius:8px;border:2px solid var(--line);font-weight:700;">
+        </div>
+        <div>
+          <label style="font-weight:700;font-size:14px;display:block;margin-bottom:4px;">Total a repartir</label>
+          <input id="emp-total" type="number" min="0" step="0.01" value="${totalToUse}" style="width:130px;padding:8px 10px;border-radius:8px;border:2px solid var(--line);font-weight:700;">
+        </div>
+        <span style="color:var(--brown-soft);font-size:13px;">Valor por parada: <b>${money(CFG.pricePerParada)}</b> (cámbialo en Ajustes). El total se recalcula solo si no lo editas a mano.</span>
       </div>
     </div>
-    <div style="background:var(--card);border-radius:14px;padding:6px;box-shadow:var(--shadow);overflow-x:auto;">
-      <table style="border-collapse:collapse;width:100%;min-width:360px;">
-        <thead><tr style="border-bottom:2px solid var(--line);">
-          <th style="padding:8px 10px;text-align:left;">Trabajador</th>
-          <th style="padding:8px 10px;">Empacadas hoy</th>
-          <th style="padding:8px 10px;text-align:right;">Valor</th>
-        </tr></thead>
-        <tbody>${rows}</tbody>
-        <tfoot><tr style="border-top:2px solid var(--line);font-weight:800;">
-          <td style="padding:10px;">Total</td>
-          <td style="padding:10px;text-align:center;">${dayTotalQty}</td>
-          <td style="padding:10px;text-align:right;">${money(dayTotalMoney)}</td>
-        </tr></tfoot>
-      </table>
+    <div style="background:var(--card);border-radius:14px;padding:12px;box-shadow:var(--shadow);margin-bottom:16px;">
+      <div style="font-weight:800;margin-bottom:8px;padding:0 4px;">¿Quién se quedó empacando hoy?</div>
+      <div style="display:flex;flex-direction:column;gap:4px;">${rows}</div>
+    </div>
+    <div style="display:flex;justify-content:space-between;align-items:center;background:var(--terracotta);color:#fff;border-radius:14px;padding:16px 20px;box-shadow:var(--shadow);margin-bottom:16px;">
+      <div>
+        <div style="font-size:13px;opacity:.9;">Total: ${money(totalToUse)} ÷ ${selectedIds.length} trabajador${selectedIds.length===1?'':'es'}</div>
+        <div style="font-size:20px;font-weight:800;">${selectedIds.length>0? money(perPerson)+' c/u' : 'Marca a los que estuvieron'}</div>
+      </div>
+      <button id="emp-save" style="background:#fff;color:var(--terracotta-dark);border:none;border-radius:10px;padding:12px 22px;font-weight:800;">Guardar</button>
     </div>
   `;
   document.getElementById('emp-date').onchange = (e)=>{ empDate = e.target.value; empLoaded=false; renderEmpaque(el); };
-  document.querySelectorAll('.emp-input').forEach(inp=>{
-    inp.oninput = ()=>{ empEntries[inp.dataset.worker] = inp.value; };
-  });
-  document.querySelectorAll('.emp-calc-open').forEach(b=>{
-    b.onclick = ()=>{
-      openCalculator((result)=>{
-        const rounded = Math.round(result);
-        const input = el.querySelector('.emp-input[data-worker="'+b.dataset.worker+'"]');
-        input.value = rounded;
-        empEntries[b.dataset.worker] = rounded;
-        const tr = input.closest('tr');
-        if(tr){
-          const moneyCell = tr.children[2];
-          moneyCell.textContent = money(rounded*(Number(CFG.pricePerPackaging)||0));
-        }
-      });
-    };
+  document.getElementById('emp-paradas').oninput = (e)=>{ empParadas = e.target.value; empTotal = null; renderEmpaque(el); };
+  document.getElementById('emp-total').oninput = (e)=>{ empTotal = e.target.value===''? 0 : Number(e.target.value); renderEmpaque(el); };
+  document.querySelectorAll('.emp-check').forEach(inp=>{
+    inp.onchange = ()=>{ empSelected[inp.dataset.worker] = inp.checked; renderEmpaque(el); };
   });
   document.getElementById('emp-save').onclick = async ()=>{
-    document.querySelectorAll('.emp-input').forEach(inp=>{ empEntries[inp.dataset.worker] = inp.value; });
     const btn = document.getElementById('emp-save');
     btn.disabled = true; btn.textContent='Guardando…';
     try{
-      for(const w of active){
-        const raw = empEntries[w.id];
-        const qty = Number(raw);
-        const docId = empDate+'_'+w.id;
-        if(raw==='' || raw==null || isNaN(qty) || qty<=0){
-          await db.doc('empaques/'+docId).delete().catch(()=>{});
-          continue;
+      const finalSelected = active.filter(w=>empSelected[w.id]);
+      // Primero borra lo que había guardado ese día, luego vuelve a crear según la selección actual.
+      const prev = await loadEmpaquesForDate(empDate);
+      for(const p of prev){ await db.doc('empaques/'+p.id).delete().catch(()=>{}); }
+      if(finalSelected.length>0 && totalToUse>0){
+        const share = Math.round((totalToUse/finalSelected.length)*100)/100;
+        for(const w of finalSelected){
+          await db.doc('empaques/'+empDate+'_'+w.id).set({
+            date: empDate, workerId: w.id, workerName: w.name,
+            paradas: paradasNum, totalAmount: totalToUse, participantCount: finalSelected.length,
+            amount: share, updatedAt: Date.now()
+          });
         }
-        await db.doc('empaques/'+docId).set({
-          date: empDate, workerId: w.id, workerName: w.name,
-          quantity: qty, price: Number(CFG.pricePerPackaging)||0,
-          updatedAt: Date.now()
-        });
       }
-      showToast('Empacadas guardadas ✓');
+      showToast('Empaque guardado ✓');
       empLoaded = false;
       renderEmpaque(el);
     }catch(err){ showToast('Error al guardar', true); }
@@ -885,10 +884,10 @@ async function renderSaldos(el){
     const weekTrays = wk.reduce((s,e)=>s+(Number(e.quantity)||0),0);
     const weekMoney = wk.reduce((s,e)=>s+(Number(e.quantity)||0)*(Number(e.price)||0),0);
     const wkEmp = weekEmpaqueEntries.filter(e=>e.workerId===w.id);
-    const weekEmpQty = wkEmp.reduce((s,e)=>s+(Number(e.quantity)||0),0);
-    const weekEmpMoney = wkEmp.reduce((s,e)=>s+(Number(e.quantity)||0)*(Number(e.price)||0),0);
+    const weekEmpDays = wkEmp.length;
+    const weekEmpMoney = wkEmp.reduce((s,e)=>s+(Number(e.amount)||0),0);
     const pagos = allPagos.filter(p=>p.workerId===w.id).sort((a,b)=>(b.createdAt||0)-(a.createdAt||0)).slice(0,5);
-    return {w, saldo, weekTrays, weekMoney, weekEmpQty, weekEmpMoney, pagos};
+    return {w, saldo, weekTrays, weekMoney, weekEmpDays, weekEmpMoney, pagos};
   }).sort((a,b)=>b.saldo-a.saldo);
 
   const totalSaldo = rows.reduce((s,x)=>s+x.saldo,0);
@@ -910,7 +909,7 @@ async function renderSaldos(el){
           <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;">
             <div>
               <div style="font-weight:800;font-size:16px;">${esc(x.w.name)}</div>
-              <div style="font-size:12px;color:var(--brown-soft);">${x.weekTrays} latas · ${money(x.weekMoney)}${x.weekEmpQty>0 ? ` · ${x.weekEmpQty} empacadas · ${money(x.weekEmpMoney)}` : ''}</div>
+              <div style="font-size:12px;color:var(--brown-soft);">${x.weekTrays} latas · ${money(x.weekMoney)}${x.weekEmpDays>0 ? ` · ${x.weekEmpDays} día${x.weekEmpDays===1?'':'s'} de empaque · ${money(x.weekEmpMoney)}` : ''}</div>
             </div>
             <div style="display:flex;align-items:center;gap:10px;">
               <div style="text-align:right;">
@@ -1130,9 +1129,9 @@ function renderAjustes(el){
         <div style="font-size:12px;color:var(--brown-soft);margin-top:4px;">Se aplica a todas las latas que se registren de aquí en adelante; lo ya guardado conserva el valor con el que se pagó.</div>
       </div>
       <div>
-        <label style="font-weight:700;font-size:14px;">Valor por empacada</label>
-        <input id="cfg-price-emp" type="number" step="0.01" min="0" value="${esc(CFG.pricePerPackaging)}" style="width:100%;padding:10px;border-radius:8px;border:2px solid var(--line);margin-top:6px;">
-        <div style="font-size:12px;color:var(--brown-soft);margin-top:4px;">Lo que se paga por cada empacada, aparte de las latas. Se usa en la pestaña "Empaque".</div>
+        <label style="font-weight:700;font-size:14px;">Valor por parada (empaque)</label>
+        <input id="cfg-price-parada" type="number" step="0.01" min="0" value="${esc(CFG.pricePerParada)}" style="width:100%;padding:10px;border-radius:8px;border:2px solid var(--line);margin-top:6px;">
+        <div style="font-size:12px;color:var(--brown-soft);margin-top:4px;">Ejemplo: si por 7 paradas pagas $24 en total, el valor por parada es 24 ÷ 7 = ${(24/7).toFixed(2)}. Ese total se reparte entre los que se queden empacando ese día, en la pestaña "Empaque".</div>
       </div>
       <div>
         <label style="font-weight:700;font-size:14px;">Símbolo de moneda</label>
@@ -1159,7 +1158,7 @@ function renderAjustes(el){
       currency: document.getElementById('cfg-currency').value || CFG.currency,
       decimals: Number(document.getElementById('cfg-decimals').value),
       pricePerTray: Number(document.getElementById('cfg-price').value) || 0,
-      pricePerPackaging: Number(document.getElementById('cfg-price-emp').value) || 0
+      pricePerParada: Number(document.getElementById('cfg-price-parada').value) || 0
     };
     const newPwd = document.getElementById('cfg-pwd').value;
     if(newPwd) patch.adminPassword = newPwd;
