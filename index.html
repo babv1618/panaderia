@@ -130,6 +130,14 @@ let empParadas = ''; // "paradas" hechas ese día (buffer de texto)
 let empTotal = null; // total del día a repartir (buffer numérico; null = usar el calculado)
 let empSelected = {}; // workerId -> true si estuvo presente empacando ese día
 let empLoaded = false;
+let tandaTipos = []; // tipos de tanda: {id, name, pricePerTanda, order}
+let tandaTiposLoaded = false;
+let tandaTipoSel = null; // id del tipo seleccionado
+let tandaDate = todayStr();
+let tandaCount = ''; // tandadas hechas ese día (buffer de texto)
+let tandaTotal = null; // total del día a repartir (buffer numérico; null = usar el calculado)
+let tandaSelected = {}; // workerId -> true si ayudó ese día con ese tipo
+let tandaLoaded = false;
 let prodDate = todayStr();
 let prodEntries = {}; // productId -> qty buffer
 let prodLoaded = false;
@@ -194,6 +202,24 @@ async function loadAllEmpaques(){
   const snap = await db.collection('empaques').get();
   return snap.docs.map(d => Object.assign({id:d.id}, d.data()));
 }
+// "tandaTipos" = productos que se pagan por tandada (prestiños, rosquitas de panela, cachos, ...)
+async function loadTandaTipos(){
+  const snap = await db.collection('tandaTipos').get();
+  tandaTipos = snap.docs.map(d => Object.assign({id:d.id}, d.data())).sort((a,b)=> (a.order||0)-(b.order||0));
+}
+// "tandas" = llenadas/tandadas diarias de un tipo de producto, repartidas entre quienes ayudaron
+async function loadTandasForDate(dateStr){
+  const snap = await db.collection('tandas').where('date','==',dateStr).get();
+  return snap.docs.map(d => Object.assign({id:d.id}, d.data()));
+}
+async function loadTandasRange(startStr, endStr){
+  const snap = await db.collection('tandas').where('date','>=',startStr).where('date','<=',endStr).get();
+  return snap.docs.map(d => Object.assign({id:d.id}, d.data()));
+}
+async function loadAllTandas(){
+  const snap = await db.collection('tandas').get();
+  return snap.docs.map(d => Object.assign({id:d.id}, d.data()));
+}
 // "inventory" = producción diaria por producto horneado
 async function loadInventoryForDate(dateStr){
   const snap = await db.collection('inventory').where('date','==',dateStr).get();
@@ -203,13 +229,14 @@ async function loadInventoryRange(startStr, endStr){
   const snap = await db.collection('inventory').where('date','>=',startStr).where('date','<=',endStr).get();
   return snap.docs.map(d => Object.assign({id:d.id}, d.data()));
 }
-function computeSaldo(worker, allLatas, allPagos, allEmpaques){
+function computeSaldo(worker, allLatas, allPagos, allEmpaques, allTandas){
   const base = Number(worker.saldoBase)||0;
   const earnedLatas = allLatas.filter(e=>e.workerId===worker.id).reduce((s,e)=>s+(Number(e.quantity)||0)*(Number(e.price)||0),0);
-  // Empaque: a cada trabajador se le guarda directamente su parte ("amount") del total del día.
+  // Empaque y Tandas: a cada trabajador se le guarda directamente su parte ("amount") del total del día.
   const earnedEmpaques = (allEmpaques||[]).filter(e=>e.workerId===worker.id).reduce((s,e)=>s+(Number(e.amount)||0),0);
+  const earnedTandas = (allTandas||[]).filter(e=>e.workerId===worker.id).reduce((s,e)=>s+(Number(e.amount)||0),0);
   const paid = allPagos.filter(p=>p.workerId===worker.id).reduce((s,p)=>s+(Number(p.amount)||0),0);
-  return base + earnedLatas + earnedEmpaques - paid;
+  return base + earnedLatas + earnedEmpaques + earnedTandas - paid;
 }
 
 /* ---------------- Boot ---------------- */
@@ -445,17 +472,21 @@ function attachAdminLogin(){
 /* ---------------- Worker dashboard ---------------- */
 let workerWeekData = null;
 let workerSaldo = null;
+let workerOtros = []; // lista combinada de empaque + tandas de la semana, para mostrarle al trabajador
 async function fetchWorkerData(){
   const start = workerWeekStart, end = addDays(start,6);
-  const [latasRange, empaquesRange, allLatas, allEmpaques, allPagos] = await Promise.all([
+  const [latasRange, empaquesRange, tandasRange, allLatas, allEmpaques, allTandas, allPagos] = await Promise.all([
     loadLatasRange(toDateStr(start), toDateStr(end)),
     loadEmpaquesRange(toDateStr(start), toDateStr(end)),
+    loadTandasRange(toDateStr(start), toDateStr(end)),
     loadAllLatas(),
     loadAllEmpaques(),
+    loadAllTandas(),
     loadAllPagos()
   ]);
   const weekEntries = latasRange.filter(e=>e.workerId===currentWorker.id);
   const weekEmpaqueEntries = empaquesRange.filter(e=>e.workerId===currentWorker.id);
+  const weekTandaEntries = tandasRange.filter(e=>e.workerId===currentWorker.id);
   const days = [];
   let weekTrays=0, weekMoney=0;
   for(let i=0;i<7;i++){
@@ -467,11 +498,14 @@ async function fetchWorkerData(){
     weekTrays += trays; weekMoney += moneyy;
     days.push({date:d, trays, money:moneyy});
   }
-  const weekEmpDays = weekEmpaqueEntries.length;
-  const weekEmpMoney = weekEmpaqueEntries.reduce((s,e)=>s+(Number(e.amount)||0),0);
-  workerWeekData = {days, weekTrays, weekMoney, weekEmpDays, weekEmpMoney};
+  workerOtros = [
+    ...weekEmpaqueEntries.map(e=>({date:e.date, label:'Empaque', amount:Number(e.amount)||0})),
+    ...weekTandaEntries.map(e=>({date:e.date, label:e.tipoName||'Tanda', amount:Number(e.amount)||0}))
+  ].sort((a,b)=> b.date.localeCompare(a.date));
+  const weekOtrosMoney = workerOtros.reduce((s,e)=>s+e.amount,0);
+  workerWeekData = {days, weekTrays, weekMoney, weekOtrosMoney};
 
-  workerSaldo = computeSaldo(currentWorker, allLatas, allPagos, allEmpaques);
+  workerSaldo = computeSaldo(currentWorker, allLatas, allPagos, allEmpaques, allTandas);
   workerPagos = allPagos.filter(p=>p.workerId===currentWorker.id).sort((a,b)=>(b.createdAt||0)-(a.createdAt||0));
   render();
 }
@@ -498,9 +532,8 @@ function renderWorkerDash(){
     <div style="background:var(--card);border-radius:14px;padding:16px 20px;box-shadow:var(--shadow);margin-bottom:14px;display:flex;gap:24px;flex-wrap:wrap;">
       <div><div style="font-size:22px;font-weight:800;">${data? data.weekTrays : '…'}</div><div style="font-size:12px;color:var(--brown-soft);">latas</div></div>
       <div><div style="font-size:22px;font-weight:800;">${data? money(data.weekMoney) : '…'}</div><div style="font-size:12px;color:var(--brown-soft);">producido</div></div>
-      ${data && data.weekEmpDays>0 ? `
-      <div><div style="font-size:22px;font-weight:800;">${data.weekEmpDays}</div><div style="font-size:12px;color:var(--brown-soft);">días empacando</div></div>
-      <div><div style="font-size:22px;font-weight:800;">${money(data.weekEmpMoney)}</div><div style="font-size:12px;color:var(--brown-soft);">por empaque</div></div>
+      ${data && data.weekOtrosMoney>0 ? `
+      <div><div style="font-size:22px;font-weight:800;">${money(data.weekOtrosMoney)}</div><div style="font-size:12px;color:var(--brown-soft);">otros trabajos</div></div>
       ` : ''}
     </div>
 
@@ -521,6 +554,22 @@ function renderWorkerDash(){
         </div>
       `).join('') : '<div style="text-align:center;color:var(--brown-soft);padding:30px;">Cargando…</div>'}
     </div>
+
+    ${workerOtros.length>0 ? `
+    <div style="font-weight:800;margin:22px 0 10px;">🔁 Otros trabajos esta semana</div>
+    <div style="background:var(--card);border-radius:14px;padding:6px;box-shadow:var(--shadow);margin-bottom:8px;">
+      <div style="display:flex;flex-direction:column;">
+        ${workerOtros.map((o,i)=>`
+          <div style="padding:12px 14px;display:flex;justify-content:space-between;align-items:center;gap:10px;${i>0?'border-top:1px solid var(--line);':''}">
+            <div>
+              <div style="font-weight:700;font-size:14px;">${esc(o.label)}</div>
+              <div style="font-size:12px;color:var(--brown-soft);">${esc(o.date)}</div>
+            </div>
+            <div style="font-weight:800;color:var(--terracotta-dark);">${money(o.amount)}</div>
+          </div>
+        `).join('')}
+      </div>
+    </div>` : ''}
 
     <div style="font-weight:800;margin:22px 0 10px;">💵 Pagos recibidos</div>
     <div style="background:var(--card);border-radius:14px;padding:6px;box-shadow:var(--shadow);">
@@ -555,6 +604,7 @@ function renderAdminDash(){
   const tabs = [
     {id:'registrar', label:'📝 Latas'},
     {id:'empaque', label:'🧺 Empaque'},
+    {id:'tandas', label:'🔁 Tandas'},
     {id:'produccion', label:'🍞 Producción'},
     {id:'saldos', label:'💰 Saldos'},
     {id:'inventario', label:'📦 Inventario'},
@@ -584,6 +634,7 @@ function attachAdminDash(){
   const el = document.getElementById('tabcontent');
   if(adminTab==='registrar') renderRegistrar(el);
   else if(adminTab==='empaque') renderEmpaque(el);
+  else if(adminTab==='tandas') renderTandas(el);
   else if(adminTab==='produccion') renderProduccion(el);
   else if(adminTab==='saldos') renderSaldos(el);
   else if(adminTab==='inventario') renderInventario(el);
@@ -794,6 +845,186 @@ async function renderEmpaque(el){
   };
 }
 
+/* ---------- Tandas (prestiños, rosquitas de panela, cachos, ...; repartidas entre quienes ayudaron) ---------- */
+async function renderTandas(el){
+  const active = workers.filter(w=>w.active!==false);
+  el.innerHTML = `<div style="text-align:center;padding:30px;color:var(--brown-soft);">Cargando…</div>`;
+  if(!tandaTiposLoaded){
+    await loadTandaTipos();
+    tandaTiposLoaded = true;
+    if(!tandaTipoSel && tandaTipos.length) tandaTipoSel = tandaTipos[0].id;
+  }
+
+  if(tandaTipos.length===0){
+    el.innerHTML = `
+      <div style="background:var(--card);border-radius:14px;padding:24px;box-shadow:var(--shadow);max-width:420px;">
+        <div style="color:var(--brown-soft);margin-bottom:14px;">Aún no tienes productos por tandada (ej: Prestiños, Rosquitas de panela, Cachos). Agrega el primero:</div>
+        <div style="display:flex;gap:10px;flex-wrap:wrap;">
+          <input id="tt-name" placeholder="Nombre (ej: Prestiños)" style="flex:1;min-width:160px;padding:10px;border-radius:8px;border:2px solid var(--line);">
+          <input id="tt-price" type="number" step="0.01" min="0" placeholder="Valor por tandada" style="width:150px;padding:10px;border-radius:8px;border:2px solid var(--line);">
+          <button id="tt-add" style="background:var(--terracotta);color:#fff;border:none;border-radius:8px;padding:10px 18px;font-weight:800;">Agregar</button>
+        </div>
+      </div>`;
+    document.getElementById('tt-add').onclick = async ()=>{
+      const name = document.getElementById('tt-name').value.trim();
+      const price = Number(document.getElementById('tt-price').value)||0;
+      if(!name){ showToast('Escribe un nombre', true); return; }
+      const id = uid();
+      await db.doc('tandaTipos/'+id).set({name, pricePerTanda:price, order: tandaTipos.length, createdAt:Date.now()});
+      tandaTiposLoaded = false;
+      renderTandas(el);
+    };
+    return;
+  }
+
+  if(active.length===0){
+    el.innerHTML = `<div style="background:var(--card);border-radius:14px;padding:24px;text-align:center;color:var(--brown-soft);box-shadow:var(--shadow);">Agrega primero tus trabajadores en la pestaña "Trabajadores".</div>`;
+    return;
+  }
+
+  if(!tandaTipoSel) tandaTipoSel = tandaTipos[0].id;
+  const tipo = tandaTipos.find(t=>t.id===tandaTipoSel) || tandaTipos[0];
+
+  if(!tandaLoaded){
+    const dayEntries = (await loadTandasForDate(tandaDate)).filter(e=>e.tipoId===tipo.id);
+    tandaSelected = {};
+    if(dayEntries.length){
+      tandaCount = String(dayEntries[0].tandas!=null ? dayEntries[0].tandas : '');
+      tandaTotal = dayEntries[0].totalAmount!=null ? Number(dayEntries[0].totalAmount) : null;
+      dayEntries.forEach(e=>{ tandaSelected[e.workerId] = true; });
+    } else {
+      tandaCount = '';
+      tandaTotal = null;
+    }
+    tandaLoaded = true;
+  }
+
+  const countNum = Number(tandaCount)||0;
+  const computedTotal = Math.round(countNum * (Number(tipo.pricePerTanda)||0) * 100)/100;
+  const totalToUse = tandaTotal!=null ? tandaTotal : computedTotal;
+  const selectedIds = active.filter(w=>tandaSelected[w.id]).map(w=>w.id);
+  const perPerson = selectedIds.length>0 ? totalToUse/selectedIds.length : 0;
+
+  const workerRows = active.map(w=>{
+    const checked = !!tandaSelected[w.id];
+    return `<label style="display:flex;align-items:center;gap:10px;padding:10px 12px;border-radius:10px;background:${checked?'var(--cream2)':'transparent'};cursor:pointer;">
+      <input type="checkbox" class="td-check" data-worker="${esc(w.id)}" ${checked?'checked':''} style="width:20px;height:20px;">
+      <span style="font-weight:700;flex:1;">${esc(w.name)}</span>
+      ${checked ? `<span style="font-weight:800;color:var(--terracotta-dark);">${money(perPerson)}</span>` : ''}
+    </label>`;
+  }).join('');
+
+  const tipoRows = tandaTipos.map(t=>`
+    <div style="display:flex;align-items:center;gap:10px;padding:8px 4px;">
+      <input class="tt-name-edit" data-id="${esc(t.id)}" value="${esc(t.name)}" style="flex:1;font-weight:700;padding:8px;border-radius:8px;border:2px solid var(--line);">
+      <input class="tt-price-edit" data-id="${esc(t.id)}" type="number" step="0.01" min="0" value="${esc(t.pricePerTanda)}" style="width:120px;padding:8px;border-radius:8px;border:2px solid var(--line);text-align:center;">
+      <button class="tt-del" data-id="${esc(t.id)}" style="background:none;border:none;color:var(--red);font-weight:700;">🗑</button>
+    </div>
+  `).join('');
+
+  el.innerHTML = `
+    <div style="background:var(--card);border-radius:14px;padding:18px;box-shadow:var(--shadow);margin-bottom:16px;">
+      <div style="display:flex;gap:14px;align-items:flex-end;flex-wrap:wrap;">
+        <div>
+          <label style="font-weight:700;font-size:14px;display:block;margin-bottom:4px;">Producto</label>
+          <select id="td-tipo" style="padding:8px 10px;border-radius:8px;border:2px solid var(--line);font-weight:700;">
+            ${tandaTipos.map(t=>`<option value="${esc(t.id)}" ${t.id===tipo.id?'selected':''}>${esc(t.name)}</option>`).join('')}
+          </select>
+        </div>
+        <div>
+          <label style="font-weight:700;font-size:14px;display:block;margin-bottom:4px;">Fecha</label>
+          <input id="td-date" type="date" value="${tandaDate}" max="${todayStr()}" style="padding:8px 10px;border-radius:8px;border:2px solid var(--line);font-weight:700;">
+        </div>
+        <div>
+          <label style="font-weight:700;font-size:14px;display:block;margin-bottom:4px;">Tandadas hoy</label>
+          <input id="td-count" type="number" min="0" step="1" value="${esc(tandaCount)}" placeholder="ej: 4" style="width:110px;padding:8px 10px;border-radius:8px;border:2px solid var(--line);font-weight:700;">
+        </div>
+        <div>
+          <label style="font-weight:700;font-size:14px;display:block;margin-bottom:4px;">Total a repartir</label>
+          <input id="td-total" type="number" min="0" step="0.01" value="${totalToUse}" style="width:130px;padding:8px 10px;border-radius:8px;border:2px solid var(--line);font-weight:700;">
+        </div>
+        <span style="color:var(--brown-soft);font-size:13px;">Valor por tandada de ${esc(tipo.name)}: <b>${money(tipo.pricePerTanda)}</b> (edítalo abajo). El total se recalcula solo si no lo editas a mano.</span>
+      </div>
+    </div>
+    <div style="background:var(--card);border-radius:14px;padding:12px;box-shadow:var(--shadow);margin-bottom:16px;">
+      <div style="font-weight:800;margin-bottom:8px;padding:0 4px;">¿Quién ayudó hoy con ${esc(tipo.name)}?</div>
+      <div style="display:flex;flex-direction:column;gap:4px;">${workerRows}</div>
+    </div>
+    <div style="display:flex;justify-content:space-between;align-items:center;background:var(--terracotta);color:#fff;border-radius:14px;padding:16px 20px;box-shadow:var(--shadow);margin-bottom:16px;">
+      <div>
+        <div style="font-size:13px;opacity:.9;">Total: ${money(totalToUse)} ÷ ${selectedIds.length} trabajador${selectedIds.length===1?'':'es'}</div>
+        <div style="font-size:20px;font-weight:800;">${selectedIds.length>0? money(perPerson)+' c/u' : 'Marca a los que ayudaron'}</div>
+      </div>
+      <button id="td-save" style="background:#fff;color:var(--terracotta-dark);border:none;border-radius:10px;padding:12px 22px;font-weight:800;">Guardar</button>
+    </div>
+    <div style="background:var(--card);border-radius:14px;padding:18px;box-shadow:var(--shadow);">
+      <div style="font-weight:800;margin-bottom:10px;">Productos por tandada</div>
+      ${tipoRows}
+      <div style="display:flex;gap:10px;flex-wrap:wrap;margin-top:10px;padding-top:10px;border-top:1px dashed var(--line);">
+        <input id="tt-name" placeholder="Nombre nuevo producto" style="flex:1;min-width:160px;padding:8px;border-radius:8px;border:2px solid var(--line);">
+        <input id="tt-price" type="number" step="0.01" min="0" placeholder="Valor por tandada" style="width:150px;padding:8px;border-radius:8px;border:2px solid var(--line);">
+        <button id="tt-add" style="background:var(--cream2);border:none;border-radius:8px;padding:8px 16px;font-weight:800;">+ Agregar</button>
+      </div>
+    </div>
+  `;
+  document.getElementById('td-tipo').onchange = (e)=>{ tandaTipoSel = e.target.value; tandaLoaded=false; renderTandas(el); };
+  document.getElementById('td-date').onchange = (e)=>{ tandaDate = e.target.value; tandaLoaded=false; renderTandas(el); };
+  document.getElementById('td-count').oninput = (e)=>{ tandaCount = e.target.value; tandaTotal = null; renderTandas(el); };
+  document.getElementById('td-total').oninput = (e)=>{ tandaTotal = e.target.value===''? 0 : Number(e.target.value); renderTandas(el); };
+  document.querySelectorAll('.td-check').forEach(inp=>{
+    inp.onchange = ()=>{ tandaSelected[inp.dataset.worker] = inp.checked; renderTandas(el); };
+  });
+  document.getElementById('td-save').onclick = async ()=>{
+    const btn = document.getElementById('td-save');
+    btn.disabled = true; btn.textContent='Guardando…';
+    try{
+      const finalSelected = active.filter(w=>tandaSelected[w.id]);
+      const prevAll = await loadTandasForDate(tandaDate);
+      const prevThisTipo = prevAll.filter(e=>e.tipoId===tipo.id);
+      for(const p of prevThisTipo){ await db.doc('tandas/'+p.id).delete().catch(()=>{}); }
+      if(finalSelected.length>0 && totalToUse>0){
+        const share = Math.round((totalToUse/finalSelected.length)*100)/100;
+        for(const w of finalSelected){
+          await db.doc('tandas/'+tandaDate+'_'+tipo.id+'_'+w.id).set({
+            date: tandaDate, tipoId: tipo.id, tipoName: tipo.name,
+            workerId: w.id, workerName: w.name,
+            tandas: countNum, totalAmount: totalToUse, participantCount: finalSelected.length,
+            amount: share, updatedAt: Date.now()
+          });
+        }
+      }
+      showToast('Tandas guardadas ✓');
+      tandaLoaded = false;
+      renderTandas(el);
+    }catch(err){ showToast('Error al guardar', true); }
+    btn.disabled = false; btn.textContent='Guardar';
+  };
+  document.querySelectorAll('.tt-name-edit').forEach(inp=>{
+    inp.onblur = async ()=>{ await db.doc('tandaTipos/'+inp.dataset.id).update({name: inp.value.trim()}); tandaTiposLoaded=false; };
+  });
+  document.querySelectorAll('.tt-price-edit').forEach(inp=>{
+    inp.onblur = async ()=>{ await db.doc('tandaTipos/'+inp.dataset.id).update({pricePerTanda: Number(inp.value)||0}); tandaTiposLoaded=false; };
+  });
+  document.querySelectorAll('.tt-del').forEach(b=>{
+    b.onclick = async ()=>{
+      if(!confirm('¿Eliminar este producto por tandada? El historial ya guardado se conserva.')) return;
+      await db.doc('tandaTipos/'+b.dataset.id).delete();
+      if(tandaTipoSel===b.dataset.id) tandaTipoSel = null;
+      tandaTiposLoaded = false; tandaLoaded = false;
+      renderTandas(el);
+    };
+  });
+  document.getElementById('tt-add').onclick = async ()=>{
+    const name = document.getElementById('tt-name').value.trim();
+    const price = Number(document.getElementById('tt-price').value)||0;
+    if(!name){ showToast('Escribe un nombre', true); return; }
+    const id = uid();
+    await db.doc('tandaTipos/'+id).set({name, pricePerTanda:price, order: tandaTipos.length, createdAt:Date.now()});
+    tandaTiposLoaded = false;
+    renderTandas(el);
+  };
+}
+
 /* ---------- Producción diaria por producto (inventario) ---------- */
 async function renderProduccion(el){
   if(products.length===0){
@@ -873,19 +1104,21 @@ async function renderProduccion(el){
 /* ---------- Saldos (cuánto se le debe a cada trabajador) ---------- */
 async function renderSaldos(el){
   el.innerHTML = `<div style="text-align:center;padding:30px;color:var(--brown-soft);">Cargando…</div>`;
-  const [allLatas, allPagos, allEmpaques] = await Promise.all([loadAllLatas(), loadAllPagos(), loadAllEmpaques()]);
+  const [allLatas, allPagos, allEmpaques, allTandas] = await Promise.all([loadAllLatas(), loadAllPagos(), loadAllEmpaques(), loadAllTandas()]);
   const start = saldosWeekStart, end = addDays(start,6);
   const weekEntries = allLatas.filter(e=>e.date>=toDateStr(start) && e.date<=toDateStr(end));
   const weekEmpaqueEntries = allEmpaques.filter(e=>e.date>=toDateStr(start) && e.date<=toDateStr(end));
+  const weekTandaEntries = allTandas.filter(e=>e.date>=toDateStr(start) && e.date<=toDateStr(end));
   const active = workers.filter(w=>w.active!==false);
   const rows = active.map(w=>{
-    const saldo = computeSaldo(w, allLatas, allPagos, allEmpaques);
+    const saldo = computeSaldo(w, allLatas, allPagos, allEmpaques, allTandas);
     const wk = weekEntries.filter(e=>e.workerId===w.id);
     const weekTrays = wk.reduce((s,e)=>s+(Number(e.quantity)||0),0);
     const weekMoney = wk.reduce((s,e)=>s+(Number(e.quantity)||0)*(Number(e.price)||0),0);
     const wkEmp = weekEmpaqueEntries.filter(e=>e.workerId===w.id);
-    const weekEmpDays = wkEmp.length;
-    const weekEmpMoney = wkEmp.reduce((s,e)=>s+(Number(e.amount)||0),0);
+    const wkTanda = weekTandaEntries.filter(e=>e.workerId===w.id);
+    const weekEmpDays = wkEmp.length + wkTanda.length;
+    const weekEmpMoney = wkEmp.reduce((s,e)=>s+(Number(e.amount)||0),0) + wkTanda.reduce((s,e)=>s+(Number(e.amount)||0),0);
     const pagos = allPagos.filter(p=>p.workerId===w.id).sort((a,b)=>(b.createdAt||0)-(a.createdAt||0)).slice(0,5);
     return {w, saldo, weekTrays, weekMoney, weekEmpDays, weekEmpMoney, pagos};
   }).sort((a,b)=>b.saldo-a.saldo);
@@ -909,7 +1142,7 @@ async function renderSaldos(el){
           <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;">
             <div>
               <div style="font-weight:800;font-size:16px;">${esc(x.w.name)}</div>
-              <div style="font-size:12px;color:var(--brown-soft);">${x.weekTrays} latas · ${money(x.weekMoney)}${x.weekEmpDays>0 ? ` · ${x.weekEmpDays} día${x.weekEmpDays===1?'':'s'} de empaque · ${money(x.weekEmpMoney)}` : ''}</div>
+              <div style="font-size:12px;color:var(--brown-soft);">${x.weekTrays} latas · ${money(x.weekMoney)}${x.weekEmpDays>0 ? ` · ${x.weekEmpDays} otro${x.weekEmpDays===1?'':'s'} (empaque/tandas) · ${money(x.weekEmpMoney)}` : ''}</div>
             </div>
             <div style="display:flex;align-items:center;gap:10px;">
               <div style="text-align:right;">
